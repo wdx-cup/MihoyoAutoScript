@@ -49,6 +49,7 @@
 
 import argparse
 import base64
+import hashlib
 import json
 import os
 import re
@@ -67,8 +68,13 @@ USER_AGENT = f"Mozilla/5.0 miHoYoBBS/{APP_VERSION} Capture/2.2.0"
 
 CREATE_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/createQRLogin"
 QUERY_URL = "https://passport-api.mihoyo.com/account/ma-cn-passport/app/queryQRLoginStatus"
-COOKIE_TOKEN_URL = "https://passport-api.mihoyo.com/account/auth/api/getCookieAccountInfoBySToken"
-LTOKEN_URL = "https://passport-api.mihoyo.com/account/auth/api/getLTokenBySToken"
+# 2026-11 起旧接口 getCookieAccountInfoBySToken / getLTokenBySToken 已废弃，
+# 调用一律返回 -464「请使用最新版本产品/链接」，改用 V2 换票接口。
+EXCHANGE_URL = "https://passport-api.mihoyo.com/account/ma-cn-session/app/exchange"
+# V2 换票接口的 DS 签名盐（公开常量，随 App 版本变化）
+SALT_PASSPORT = "JwYDpKvLj6MrMqqYU6jTKF17KNO2PXoS"
+PASSPORT_VERSION = "2.44.0"
+BBS_APP_VERSION = "2.117.0"
 
 DEFAULT_OUTPUT = os.path.join("config", "config.yaml")
 QR_IMAGE = "miyoushe_login_qr.png"
@@ -162,30 +168,72 @@ def wait_confirm(device_id, ticket, timeout=120, on_status=None):
 #  2. 换取凭据
 # ============================================================
 
-def exchange_tokens(stoken, uid, mid):
-    """用 SToken 换取旧版 cookie_token 与 ltoken
+def _exchange_once(stoken, mid, device, target):
+    """向 V2 换票接口请求一次：target=2 取 LToken，target=4 取 CookieToken"""
+    body = json.dumps(
+        {"dst_token_type": target,
+         "src_token": {"token": stoken, "token_type": 1},
+         "mid": mid},
+        separators=(",", ":"),
+    )
+    ts = int(time.time())
+    nonce = "".join(secrets.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(6))
+    digest = hashlib.md5(
+        f"salt={SALT_PASSPORT}&t={ts}&r={nonce}&b={body}&q=".encode()
+    ).hexdigest()
 
-    signIn 接口需要的是 40 位旧版 cookie_token，不是 cookie_token_v2，
-    所以这一步不能省。
-    """
-    d1 = _get(f"{COOKIE_TOKEN_URL}?stoken={stoken}&uid={uid}", stoken, uid, mid)
-    d2 = _get(f"{LTOKEN_URL}?stoken={stoken}&uid={uid}", stoken, uid, mid)
+    headers = {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "DS": f"{ts},{nonce},{digest}",
+        "x-rpc-app_id": APP_ID,
+        "x-rpc-client_type": "2",
+        "x-rpc-app_version": BBS_APP_VERSION,
+        "x-rpc-game_biz": "bbs_cn",
+        "x-rpc-sys_version": "12",
+        "x-rpc-sdk_version": PASSPORT_VERSION,
+        "x-rpc-account_version": PASSPORT_VERSION,
+        "x-rpc-lifecycle_id": str(uuid.uuid4()),
+        "x-rpc-device_id": device.get("uuid", ""),
+        "x-rpc-device_name": device.get("name", "Xiaomi MI 6"),
+        "x-rpc-device_model": device.get("model", "Mi 6"),
+        "User-Agent": "okhttp/4.9.3",
+    }
+    if device.get("fp"):
+        headers["x-rpc-device_fp"] = device["fp"]
 
-    if d1.get("retcode") != 0:
+    req = urllib.request.Request(
+        EXCHANGE_URL, data=body.encode(), method="POST", headers=headers)
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        d = json.loads(resp.read().decode())
+
+    if d.get("retcode") != 0:
         raise RuntimeError(
-            f"SToken 无效，无法换取 cookie_token: {d1.get('message')}"
-        )
+            f"换票失败(retcode={d.get('retcode')}): {d.get('message')}")
+    token = ((d.get("data") or {}).get("token") or {}).get("token")
+    if not token:
+        raise RuntimeError("换票响应缺少 token")
+    return token
 
+
+def exchange_tokens(stoken, uid, mid, device=None):
+    """用 SToken 走 V2 换票接口换取 cookie_token 与 ltoken
+
+    两者都是 v2_ 开头、156 字符的新版 token：
+      - cookie_token 有效期约 2 天（这就是为什么必须能自动刷新）
+      - ltoken       有效期约 365 天
+    signIn 需要 cookie_token，且 cookie 里新旧字段要写成同一个值。
+    """
+    device = device or {}
     out = {
         "stoken": stoken,
         "uid": str(uid),
         "mid": str(mid),
-        "cookie_token": (d1.get("data") or {}).get("cookie_token", ""),
+        "cookie_token": "",
         "ltoken": "",
     }
-    if d2.get("retcode") == 0:
-        d = d2.get("data") or {}
-        out["ltoken"] = d.get("ltoken") or d.get("token") or ""
+    out["cookie_token"] = _exchange_once(stoken, mid, device, 4)
+    out["ltoken"] = _exchange_once(stoken, mid, device, 2)
     return out
 
 
@@ -232,6 +280,11 @@ def device_fingerprint(old_cookie):
 
 
 def build_cookie(creds, fp):
+    """组装完整 cookie
+
+    V2 字段与旧名字段写同一个值（与米游社 App 注入 WebView 的行为一致），
+    这样 signIn 与各业务接口都能读到有效凭据。
+    """
     parts = [
         f"_MHYUUID={fp['uuid']}",
         f"DEVICEFP_SEED_ID={fp['seed_id']}",
@@ -243,7 +296,9 @@ def build_cookie(creds, fp):
         f"ltuid_v2={creds['uid']}",
         f"account_id={creds['uid']}",
         f"ltuid={creds['uid']}",
+        f"cookie_token_v2={creds['cookie_token']}",
         f"cookie_token={creds['cookie_token']}",
+        f"ltoken_v2={creds['ltoken']}",
         f"ltoken={creds['ltoken']}",
         f"stoken={creds['stoken']}",
     ]
